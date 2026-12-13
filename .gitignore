@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.ps2tool_settings.json
+*.iso
+*.zso
+*.chd
+*.bin
+*.cue
+*.vcd
+*.mp4
+*.zip
