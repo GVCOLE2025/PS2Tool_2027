@@ -1,4 +1,4 @@
-"""MP4 Splitter: split an MP4 file into Part 1, Part 2, ..., Part N."""
+"""Video Splitter: split an MP4, MKV, or AVI file into Part 1, Part 2, ..., Part N."""
 
 from __future__ import annotations
 
@@ -93,7 +93,41 @@ def plan_split_outputs(
     return [out_dir / f"{stem} - Part {i}{suffix}" for i in range(1, num_parts + 1)]
 
 
-def split_mp4(
+def _reencode_args_for_suffix(suffix: str) -> list[str]:
+    ext = suffix.lower()
+    if ext == ".avi":
+        return ["-c:v", "mpeg4", "-qscale:v", "3", "-c:a", "mp2", "-b:a", "192k"]
+    if ext in (".mp4", ".m4v", ".mov"):
+        return [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ]
+    # MKV and other containers
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+    ]
+
+
+def split_video(
     input_path: Path,
     num_parts: int,
     output_dir: Path | None = None,
@@ -104,7 +138,7 @@ def split_mp4(
     progress: ProgressCallback | None = None,
     cancel: threading.Event | None = None,
 ) -> list[Path]:
-    """Split an MP4 video into `num_parts` equal-duration parts."""
+    """Split a video (MP4, MKV, AVI, etc.) into `num_parts` equal-duration parts."""
     input_path = Path(input_path)
     if not input_path.is_file():
         raise FileNotFoundError(f"Input video not found: {input_path}")
@@ -126,6 +160,7 @@ def split_mp4(
     total_duration = get_video_duration(input_path, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe_path)
     part_duration = total_duration / num_parts
 
+    ext = (input_path.suffix or ".mp4").lower()
     created: list[Path] = []
     for idx, out_file in enumerate(outputs):
         check_cancel(cancel)
@@ -139,34 +174,15 @@ def split_mp4(
             cmd += ["-i", str(input_path), "-ss", f"{start_sec:.3f}"]
             if part_num < num_parts:
                 cmd += ["-t", f"{part_duration:.3f}"]
-            cmd += [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "20",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                str(out_file),
-            ]
+            cmd += _reencode_args_for_suffix(ext) + [str(out_file)]
         else:
             cmd += ["-ss", f"{start_sec:.3f}", "-i", str(input_path)]
             if part_num < num_parts:
                 cmd += ["-t", f"{part_duration:.3f}"]
-            cmd += [
-                "-c",
-                "copy",
-                "-avoid_negative_ts",
-                "make_zero",
-                "-movflags",
-                "+faststart",
-                str(out_file),
-            ]
+            cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+            if ext in (".mp4", ".m4v", ".mov"):
+                cmd += ["-movflags", "+faststart"]
+            cmd += [str(out_file)]
 
         proc = subprocess.Popen(
             cmd,
@@ -179,7 +195,7 @@ def split_mp4(
             if cancel is not None and cancel.is_set():
                 proc.terminate()
                 proc.wait(timeout=5)
-                raise CancelledError("MP4 split cancelled by user.")
+                raise CancelledError("Video split cancelled by user.")
             try:
                 proc.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
@@ -195,3 +211,7 @@ def split_mp4(
             progress(part_num / num_parts, f"Finished Part {part_num}/{num_parts}")
 
     return created
+
+
+# Backwards-compatible alias
+split_mp4 = split_video

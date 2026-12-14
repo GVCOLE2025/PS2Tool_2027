@@ -82,6 +82,46 @@ class TestMp4Splitter(unittest.TestCase):
                 dur = mp4_splitter.get_video_duration(p)
                 self.assertGreater(dur, 0.5)
 
+    def test_split_mkv_and_avi_end_to_end(self):
+        ffmpeg = tool_env.find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("ffmpeg not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for ext, vcodec in (("mkv", "libx264"), ("avi", "mpeg4")):
+                src = tmp_dir / f"clip.{ext}"
+                res = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc=duration=4:size=160x120:rate=10",
+                        "-c:v",
+                        vcodec,
+                        "-g",
+                        "10",
+                        str(src),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+                parts = mp4_splitter.split_video(src, 2, tmp_dir / f"out_{ext}", reencode=False)
+                self.assertEqual(len(parts), 2)
+                for idx, p in enumerate(parts, start=1):
+                    self.assertEqual(p.name, f"clip - Part {idx}.{ext}")
+                    self.assertTrue(p.is_file())
+                    self.assertGreater(p.stat().st_size, 0)
+                    self.assertGreater(mp4_splitter.get_video_duration(p), 0.5)
+
 
 class TestVcdAndBinCue(unittest.TestCase):
     def test_vcd_to_bin_cue_single_and_multitrack(self):
@@ -143,6 +183,81 @@ class TestVcdAndBinCue(unittest.TestCase):
             m1_iso = converters.bin_cue_to_iso(m1_bin, tmp_dir / "mode1.iso")
             self.assertEqual(m1_iso.read_bytes(), b"".join(m1_expected))
 
+    def test_combine_bin_cue_and_manual_bins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            t1_data = b"".join(_make_raw_sector(2, bytes([1]) * 2048) for _ in range(75))  # 1 sec
+            t2_data = b"".join(_make_raw_sector(2, bytes([2]) * 2048) for _ in range(150))  # 2 sec
+            t3_data = b"".join(_make_raw_sector(2, bytes([3]) * 2048) for _ in range(75))  # 1 sec
+
+            (tmp_dir / "Game (Track 1).bin").write_bytes(t1_data)
+            (tmp_dir / "Game (Track 2).bin").write_bytes(t2_data)
+            (tmp_dir / "Game (Track 3).bin").write_bytes(t3_data)
+
+            cue = tmp_dir / "Game.cue"
+            cue.write_text(
+                'FILE "Game (Track 1).bin" BINARY\n'
+                "  TRACK 01 MODE2/2352\n"
+                "    INDEX 01 00:00:00\n"
+                'FILE "Game (Track 2).bin" BINARY\n'
+                "  TRACK 02 AUDIO\n"
+                "    INDEX 01 00:00:00\n"
+                'FILE "Game (Track 3).bin" BINARY\n'
+                "  TRACK 03 AUDIO\n"
+                "    INDEX 01 00:00:00\n",
+                encoding="utf-8",
+            )
+
+            out_bin, out_cue = converters.combine_bin_cue(cue, tmp_dir / "merged")
+            self.assertEqual(out_bin.read_bytes(), t1_data + t2_data + t3_data)
+            cue_text = out_cue.read_text(encoding="utf-8")
+            self.assertEqual(cue_text.count("FILE "), 1)
+            self.assertIn("INDEX 01 00:00:00", cue_text)
+            self.assertIn("INDEX 01 00:01:00", cue_text)
+            self.assertIn("INDEX 01 00:03:00", cue_text)
+
+            # Manual BIN file combination
+            manual_bin, manual_cue = converters.combine_bin_files(
+                [tmp_dir / "Game (Track 1).bin", tmp_dir / "Game (Track 2).bin"],
+                tmp_dir / "manual.bin",
+                generate_cue=True,
+            )
+            self.assertEqual(manual_bin.read_bytes(), t1_data + t2_data)
+            self.assertIsNotNone(manual_cue)
+            assert manual_cue is not None
+            self.assertIn("TRACK 02 AUDIO", manual_cue.read_text(encoding="utf-8"))
+
+    def test_bin_cue_to_vcd_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            t1 = b"".join(_make_raw_sector(2, bytes([10]) * 2048) for _ in range(75))  # 1 sec
+            t2 = b"".join(_make_raw_sector(2, bytes([20]) * 2048) for _ in range(75))  # 1 sec
+            (tmp_dir / "Disc (Track 1).bin").write_bytes(t1)
+            (tmp_dir / "Disc (Track 2).bin").write_bytes(t2)
+            cue = tmp_dir / "Disc.cue"
+            cue.write_text(
+                'FILE "Disc (Track 1).bin" BINARY\n'
+                "  TRACK 01 MODE2/2352\n"
+                "    INDEX 01 00:00:00\n"
+                'FILE "Disc (Track 2).bin" BINARY\n'
+                "  TRACK 02 AUDIO\n"
+                "    INDEX 01 00:00:00\n",
+                encoding="utf-8",
+            )
+
+            vcd_path = converters.bin_cue_to_vcd(cue, tmp_dir / "Disc.VCD")
+            self.assertEqual(
+                vcd_path.stat().st_size,
+                converters.VCD_HEADER_SIZE + len(t1) + len(t2),
+            )
+
+            bin_back, cue_back = converters.vcd_to_bin_cue(vcd_path, tmp_dir / "back")
+            self.assertEqual(bin_back.read_bytes(), t1 + t2)
+            cue_back_text = cue_back.read_text(encoding="utf-8")
+            self.assertIn("TRACK 01 MODE2/2352", cue_back_text)
+            self.assertIn("TRACK 02 AUDIO", cue_back_text)
+            self.assertIn("INDEX 01 00:01:00", cue_back_text)
+
 
 class TestZsoRoundTrip(unittest.TestCase):
     def test_iso_zso_iso_roundtrip(self):
@@ -188,6 +303,29 @@ class TestChdAndZip(unittest.TestCase):
             )
             self.assertEqual(cmd_dvd[1], "createdvd")
 
+    def test_build_chd_extract_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            chd = tmp_dir / "game.chd"
+            chd.write_bytes(b"")
+
+            mode_dvd, cmd_dvd = converters.build_chd_extract_command(
+                chd, tmp_dir / "game.iso", mode="dvd", chdman_path="/usr/bin/chdman"
+            )
+            self.assertEqual(mode_dvd, "dvd")
+            self.assertEqual(cmd_dvd[1], "extractdvd")
+
+            mode_cd, cmd_cd = converters.build_chd_extract_command(
+                chd,
+                tmp_dir / "game.cue",
+                mode="cd",
+                chdman_path="/usr/bin/chdman",
+                temp_bin_path=tmp_dir / "game.bin",
+            )
+            self.assertEqual(mode_cd, "cd")
+            self.assertEqual(cmd_cd[1], "extractcd")
+            self.assertIn("-ob", cmd_cd)
+
     def test_zip_archive_and_extract(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -230,11 +368,16 @@ class TestGuiSmoke(unittest.TestCase):
             for key in (
                 "dashboard",
                 "mp4_splitter",
+                "mkv_splitter",
+                "avi_splitter",
+                "bin_combine",
+                "bin_to_vcd",
                 "vcd_to_bin",
                 "bin_to_iso",
                 "iso_to_zso",
                 "zso_to_iso",
                 "iso_to_chd",
+                "chd_to_iso",
                 "zip_tool",
                 "settings",
                 "dashboard",

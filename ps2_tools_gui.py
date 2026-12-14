@@ -169,19 +169,21 @@ class ToolPage(ttk.Frame):
 
 
 # =============================================================================
-# Tool 1: MP4 Splitter
+# Tools 1-3: Video Splitters (MP4, MKV, AVI)
 # =============================================================================
 
 
-class Mp4SplitterPage(ToolPage):
-    def __init__(self, master, app: PS2ToolsApp):
+class VideoSplitterPage(ToolPage):
+    def __init__(self, master, app: PS2ToolsApp, fmt_label: str, ext: str):
+        self.fmt_label = fmt_label
+        self.ext = ext.lower()
         super().__init__(
             master,
             app,
-            "MP4 Splitter",
-            "Split an MP4 video into equal parts named '<name> - Part 1.mp4', 'Part 2.mp4', ..., 'Part N.mp4'.",
+            f"{fmt_label} Splitter",
+            f"Split a {fmt_label} video into equal parts named '<name> - Part 1.{self.ext}', 'Part 2.{self.ext}', ..., 'Part N.{self.ext}'.",
         )
-        self.run_btn.configure(text="Split MP4")
+        self.run_btn.configure(text=f"Split {fmt_label}")
 
         self.in_var = tk.StringVar()
         self.out_dir_var = tk.StringVar(value=app.settings.get("default_output_dir", ""))
@@ -191,7 +193,7 @@ class Mp4SplitterPage(ToolPage):
         grid = self.body
         grid.columnconfigure(1, weight=1)
 
-        ttk.Label(grid, text="Input MP4:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(grid, text=f"Input {fmt_label}:").grid(row=0, column=0, sticky="w", pady=4)
         ttk.Entry(grid, textvariable=self.in_var).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
         ttk.Button(grid, text="Browse...", command=self._browse_in).grid(row=0, column=2, pady=4)
 
@@ -214,9 +216,14 @@ class Mp4SplitterPage(ToolPage):
         ).pack(side="left")
 
     def _browse_in(self) -> None:
+        pat = f"*.{self.ext} *.{self.ext.upper()}"
         path = filedialog.askopenfilename(
-            title="Select MP4 Video",
-            filetypes=[("MP4 Videos", "*.mp4 *.MP4"), ("All Video Files", "*.mp4 *.mkv *.avi *.mov"), ("All Files", "*.*")],
+            title=f"Select {self.fmt_label} Video",
+            filetypes=[
+                (f"{self.fmt_label} Videos", pat),
+                ("All Video Files", "*.mp4 *.mkv *.avi *.mov"),
+                ("All Files", "*.*"),
+            ],
         )
         if path:
             self.in_var.set(path)
@@ -231,7 +238,9 @@ class Mp4SplitterPage(ToolPage):
     def on_run(self) -> None:
         in_path = self.in_var.get().strip()
         if not in_path:
-            messagebox.showwarning("Missing Input", "Please select an MP4 file to split.")
+            messagebox.showwarning(
+                "Missing Input", f"Please select a {self.fmt_label} file to split."
+            )
             return
         try:
             num_parts = int(self.parts_var.get())
@@ -248,7 +257,7 @@ class Mp4SplitterPage(ToolPage):
         ffprobe_cfg = self.app.settings.get("ffprobe_path", "")
 
         def work(progress, cancel) -> str:
-            files = mp4_splitter.split_mp4(
+            files = mp4_splitter.split_video(
                 Path(in_path),
                 num_parts,
                 out_dir,
@@ -262,7 +271,213 @@ class Mp4SplitterPage(ToolPage):
                 f"  - {f.name}" for f in files
             )
 
-        self.start_job(f"Splitting into {num_parts} parts", work)
+        self.start_job(f"Splitting {self.fmt_label} into {num_parts} parts", work)
+
+
+# =============================================================================
+# Tool 4: BIN Combine (Multi-track BIN/CUE -> Single BIN/CUE)
+# =============================================================================
+
+
+class BinCombinePage(ToolPage):
+    def __init__(self, master, app: PS2ToolsApp):
+        super().__init__(
+            master,
+            app,
+            "BIN Combine",
+            "Merge multi-track .bin files (using a .cue sheet or manual selection) into a single .bin + .cue.",
+        )
+        self.run_btn.configure(text="Combine BINs")
+
+        self.mode_var = tk.StringVar(value="cue")
+        self.in_var = tk.StringVar()
+        self.out_var = tk.StringVar()
+        self.gen_cue_var = tk.BooleanVar(value=True)
+
+        grid = self.body
+        grid.columnconfigure(1, weight=1)
+
+        mode_bar = ttk.Frame(grid)
+        mode_bar.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        ttk.Radiobutton(
+            mode_bar,
+            text="From Multi-Track CUE (Recommended)",
+            value="cue",
+            variable=self.mode_var,
+            command=self._sync_mode,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            mode_bar,
+            text="Select Multiple BIN Files Manually",
+            value="bins",
+            variable=self.mode_var,
+            command=self._sync_mode,
+        ).pack(side="left", padx=(14, 0))
+
+        self.in_label = ttk.Label(grid, text="Input CUE:")
+        self.in_label.grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(grid, textvariable=self.in_var).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(grid, text="Browse...", command=self._browse_in).grid(row=1, column=2, pady=4)
+
+        self.out_label = ttk.Label(grid, text="Output Folder:")
+        self.out_label.grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(grid, textvariable=self.out_var).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(grid, text="Browse...", command=self._browse_out).grid(row=2, column=2, pady=4)
+
+        self.cue_chk = ttk.Checkbutton(
+            grid,
+            text="Also generate matching .cue sheet (manual BIN mode)",
+            variable=self.gen_cue_var,
+        )
+        self.cue_chk.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self._sync_mode()
+
+    def _sync_mode(self) -> None:
+        if self.mode_var.get() == "cue":
+            self.in_label.configure(text="Input CUE:")
+            self.out_label.configure(text="Output Folder:")
+            self.cue_chk.configure(state="disabled")
+        else:
+            self.in_label.configure(text="Input BIN Files:")
+            self.out_label.configure(text="Output BIN File:")
+            self.cue_chk.configure(state="normal")
+
+    def _browse_in(self) -> None:
+        if self.mode_var.get() == "cue":
+            path = filedialog.askopenfilename(
+                title="Select Multi-Track CUE File",
+                filetypes=[("CUE Sheets", "*.cue *.CUE"), ("All Files", "*.*")],
+            )
+            if path:
+                self.in_var.set(path)
+                self.out_var.set(str(Path(path).parent))
+        else:
+            paths = filedialog.askopenfilenames(
+                title="Select 2+ BIN Files in Track Order",
+                filetypes=[("BIN Disc Images", "*.bin *.BIN"), ("All Files", "*.*")],
+            )
+            if paths:
+                self.in_var.set(";".join(paths))
+                first = Path(paths[0])
+                self.out_var.set(str(first.parent / f"{first.stem} (Combined).bin"))
+
+    def _browse_out(self) -> None:
+        if self.mode_var.get() == "cue":
+            folder = filedialog.askdirectory(title="Select Output Folder")
+            if folder:
+                self.out_var.set(folder)
+        else:
+            path = filedialog.asksaveasfilename(
+                title="Save Combined BIN As",
+                defaultextension=".bin",
+                filetypes=[("BIN Disc Image", "*.bin")],
+            )
+            if path:
+                self.out_var.set(path)
+
+    def on_run(self) -> None:
+        raw_in = self.in_var.get().strip()
+        if not raw_in:
+            messagebox.showwarning("Missing Input", "Please select a CUE file or BIN files.")
+            return
+
+        if self.mode_var.get() == "cue":
+            cue_p = Path(raw_in)
+            out_dir = Path(self.out_var.get().strip()) if self.out_var.get().strip() else cue_p.parent
+
+            def work(progress, cancel) -> str:
+                bin_p, cue_out = converters.combine_bin_cue(
+                    cue_p, out_dir, progress=progress, cancel=cancel
+                )
+                return f"Created:\n  - {bin_p}\n  - {cue_out}"
+
+            self.start_job("Combining BIN/CUE", work)
+        else:
+            bins = [Path(p) for p in raw_in.split(";") if p.strip()]
+            if len(bins) < 2:
+                messagebox.showwarning("Need More Files", "Select at least 2 BIN files to combine.")
+                return
+            out_bin = (
+                Path(self.out_var.get().strip())
+                if self.out_var.get().strip()
+                else bins[0].parent / f"{bins[0].stem} (Combined).bin"
+            )
+            gen_cue = bool(self.gen_cue_var.get())
+
+            def work(progress, cancel) -> str:
+                bin_p, cue_out = converters.combine_bin_files(
+                    bins, out_bin, generate_cue=gen_cue, progress=progress, cancel=cancel
+                )
+                msg = f"Created:\n  - {bin_p}"
+                if cue_out:
+                    msg += f"\n  - {cue_out}"
+                return msg
+
+            self.start_job("Combining BIN files", work)
+
+
+# =============================================================================
+# Tool 5: BIN/CUE -> VCD (POPStarter PS1 VCD)
+# =============================================================================
+
+
+class BinCueToVcdPage(ToolPage):
+    def __init__(self, master, app: PS2ToolsApp):
+        super().__init__(
+            master,
+            app,
+            "BIN/CUE → VCD",
+            "Convert a PS1 .cue (single or multi-BIN) or .bin image into a POPStarter .VCD image.",
+        )
+        self.run_btn.configure(text="Convert to VCD")
+
+        self.in_var = tk.StringVar()
+        self.out_var = tk.StringVar()
+
+        grid = self.body
+        grid.columnconfigure(1, weight=1)
+
+        ttk.Label(grid, text="Input CUE / BIN:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(grid, textvariable=self.in_var).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(grid, text="Browse...", command=self._browse_in).grid(row=0, column=2, pady=4)
+
+        ttk.Label(grid, text="Output VCD:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(grid, textvariable=self.out_var).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(grid, text="Save As...", command=self._browse_out).grid(row=1, column=2, pady=4)
+
+    def _browse_in(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select CUE or BIN File",
+            filetypes=[("CUE / BIN Images", "*.cue *.CUE *.bin *.BIN"), ("All Files", "*.*")],
+        )
+        if path:
+            self.in_var.set(path)
+            self.out_var.set(str(Path(path).with_suffix(".VCD")))
+
+    def _browse_out(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save VCD As",
+            defaultextension=".VCD",
+            filetypes=[("POPStarter VCD", "*.VCD *.vcd")],
+        )
+        if path:
+            self.out_var.set(path)
+
+    def on_run(self) -> None:
+        in_path = self.in_var.get().strip()
+        if not in_path:
+            messagebox.showwarning("Missing Input", "Please select a .cue or .bin file.")
+            return
+        out_str = self.out_var.get().strip()
+        out_path = Path(out_str) if out_str else Path(in_path).with_suffix(".VCD")
+
+        def work(progress, cancel) -> str:
+            res = converters.bin_cue_to_vcd(
+                Path(in_path), out_path, progress=progress, cancel=cancel
+            )
+            return f"Created {res}"
+
+        self.start_job("BIN/CUE → VCD", work)
 
 
 # =============================================================================
@@ -628,6 +843,101 @@ class IsoToChdPage(ToolPage):
 
 
 # =============================================================================
+# Tool 11: CHD -> ISO
+# =============================================================================
+
+
+class ChdToIsoPage(ToolPage):
+    def __init__(self, master, app: PS2ToolsApp):
+        super().__init__(
+            master,
+            app,
+            "CHD → ISO",
+            "Decompress a .chd disc image back into a standard .iso using chdman (DVD or CD).",
+        )
+        self.run_btn.configure(text="Convert to ISO")
+
+        self.in_var = tk.StringVar()
+        self.out_var = tk.StringVar()
+        self.mode_var = tk.StringVar(value="auto")
+
+        grid = self.body
+        grid.columnconfigure(1, weight=1)
+
+        ttk.Label(grid, text="Input CHD:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(grid, textvariable=self.in_var).grid(row=0, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(grid, text="Browse...", command=self._browse_in).grid(row=0, column=2, pady=4)
+
+        ttk.Label(grid, text="Output ISO:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(grid, textvariable=self.out_var).grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Button(grid, text="Save As...", command=self._browse_out).grid(row=1, column=2, pady=4)
+
+        mode_row = ttk.Frame(grid)
+        mode_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 4))
+        ttk.Label(mode_row, text="Disc Type:").pack(side="left")
+        ttk.Combobox(
+            mode_row,
+            textvariable=self.mode_var,
+            values=["auto", "dvd", "cd"],
+            state="readonly",
+            width=10,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Label(
+            mode_row,
+            text="auto = detects DVD (extractdvd) vs CD (extractcd → ISO) via chdman info",
+            foreground=TEXT_MUTED,
+        ).pack(side="left")
+
+        if not tool_env.find_chdman(app.settings.get("chdman_path", "")):
+            ttk.Label(
+                grid,
+                text="Note: chdman not detected. Install via 'sudo apt install mame-tools' (Linux) or set path in Settings.",
+                foreground=STATUS_WARN,
+            ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    def _browse_in(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select CHD File",
+            filetypes=[("CHD Disc Images", "*.chd *.CHD"), ("All Files", "*.*")],
+        )
+        if path:
+            self.in_var.set(path)
+            self.out_var.set(str(Path(path).with_suffix(".iso")))
+
+    def _browse_out(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save ISO As",
+            defaultextension=".iso",
+            filetypes=[("ISO Disc Image", "*.iso")],
+        )
+        if path:
+            self.out_var.set(path)
+
+    def on_run(self) -> None:
+        in_path = self.in_var.get().strip()
+        if not in_path:
+            messagebox.showwarning("Missing Input", "Please select a .chd file.")
+            return
+        out_str = self.out_var.get().strip()
+        out_path = Path(out_str) if out_str else Path(in_path).with_suffix(".iso")
+        mode = self.mode_var.get()
+        chdman_cfg = self.app.settings.get("chdman_path", "")
+
+        def work(progress, cancel) -> str:
+            res = converters.chd_to_iso(
+                Path(in_path),
+                out_path,
+                mode=mode,
+                chdman_path=tool_env.find_chdman(chdman_cfg),
+                progress=progress,
+                cancel=cancel,
+            )
+            return f"Created {res}"
+
+        self.start_job("CHD → ISO", work)
+
+
+# =============================================================================
 # Tool 7: Archive to ZIP (and Extract ZIP)
 # =============================================================================
 
@@ -887,8 +1197,25 @@ class DashboardPage(ttk.Frame):
             foreground=TEXT_MUTED,
         ).pack(side="left", padx=(12, 0), pady=(4, 0))
 
-        self.cards_frame = ttk.Frame(self)
-        self.cards_frame.pack(fill="both", expand=True)
+        scroll_wrap = ttk.Frame(self)
+        scroll_wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(scroll_wrap, bg=BG_APP, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_wrap, orient="vertical", command=canvas.yview)
+        self.cards_frame = ttk.Frame(canvas)
+        self._canvas_win = canvas.create_window((0, 0), window=self.cards_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        def _on_frame_cfg(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _on_canvas_cfg(event):
+            canvas.itemconfigure(self._canvas_win, width=event.width)
+
+        self.cards_frame.bind("<Configure>", _on_frame_cfg)
+        canvas.bind("<Configure>", _on_canvas_cfg)
+
         for col in range(3):
             self.cards_frame.columnconfigure(col, weight=1, uniform="card")
 
@@ -899,14 +1226,53 @@ class DashboardPage(ttk.Frame):
             child.destroy()
 
         status = tool_env.get_tool_status(self.app.settings)
+        ffmpeg_ok = bool(status["ffmpeg"]["available"])
+        ffmpeg_lbl = "Ready" if ffmpeg_ok else "Needs ffmpeg"
+        lz4_ok = bool(status["lz4"]["available"])
+        lz4_lbl = "Ready" if lz4_ok else "Needs lz4"
+        chd_ok = bool(status["chdman"]["available"])
+        chd_lbl = "Ready" if chd_ok else "Needs chdman"
+
         tools_meta = [
             (
                 "mp4_splitter",
                 "MP4 Splitter",
                 "VIDEO",
                 "Split an MP4 video into Part 1, Part 2, ..., Part N equal files.",
-                bool(status["ffmpeg"]["available"]),
-                "Ready" if status["ffmpeg"]["available"] else "Needs ffmpeg",
+                ffmpeg_ok,
+                ffmpeg_lbl,
+            ),
+            (
+                "mkv_splitter",
+                "MKV Splitter",
+                "VIDEO",
+                "Split an MKV video into Part 1, Part 2, ..., Part N equal files.",
+                ffmpeg_ok,
+                ffmpeg_lbl,
+            ),
+            (
+                "avi_splitter",
+                "AVI Splitter",
+                "VIDEO",
+                "Split an AVI video into Part 1, Part 2, ..., Part N equal files.",
+                ffmpeg_ok,
+                ffmpeg_lbl,
+            ),
+            (
+                "bin_combine",
+                "BIN Combine",
+                "PS1 / CD",
+                "Merge multi-track .bin/.cue files into a single unified .bin + .cue.",
+                True,
+                "Ready (Built-in)",
+            ),
+            (
+                "bin_to_vcd",
+                "BIN/CUE → VCD",
+                "PS1 / POPS",
+                "Convert .bin/.cue images (single or multi-BIN) into POPStarter .VCD.",
+                True,
+                "Ready (Built-in)",
             ),
             (
                 "vcd_to_bin",
@@ -929,24 +1295,32 @@ class DashboardPage(ttk.Frame):
                 "ISO → ZSO",
                 "PS2 / OPL",
                 "Compress PS2 .iso files to OPL-compatible .zso (LZ4).",
-                bool(status["lz4"]["available"]),
-                "Ready" if status["lz4"]["available"] else "Needs lz4",
+                lz4_ok,
+                lz4_lbl,
             ),
             (
                 "zso_to_iso",
                 "ZSO → ISO",
                 "PS2 / OPL",
                 "Decompress .zso images back into standard .iso files.",
-                bool(status["lz4"]["available"]),
-                "Ready" if status["lz4"]["available"] else "Needs lz4",
+                lz4_ok,
+                lz4_lbl,
             ),
             (
                 "iso_to_chd",
                 "ISO → CHD",
                 "MAME / PCSX2",
                 "Compress .iso or .cue disc images into .chd archives via chdman.",
-                bool(status["chdman"]["available"]),
-                "Ready" if status["chdman"]["available"] else "Needs chdman",
+                chd_ok,
+                chd_lbl,
+            ),
+            (
+                "chd_to_iso",
+                "CHD → ISO",
+                "MAME / PCSX2",
+                "Decompress .chd disc images back into standard .iso files via chdman.",
+                chd_ok,
+                chd_lbl,
             ),
             (
                 "zip_tool",
@@ -1019,8 +1393,8 @@ class PS2ToolsApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("PS2Tool_2027 — PS2 Media & Disc Image Suite")
-        self.geometry("960x640")
-        self.minsize(820, 560)
+        self.geometry("1040x720")
+        self.minsize(860, 580)
         self.configure(bg=BG_APP)
 
         self.settings = tool_env.load_settings()
@@ -1037,7 +1411,7 @@ class PS2ToolsApp(tk.Tk):
         ).pack(side="left")
         tk.Label(
             nav,
-            text="MP4 Splitter & Disc Image Converters",
+            text="Video Splitters & Disc Image Converters",
             bg=BG_HEADER,
             fg="#9CA3AF",
             font=("TkDefaultFont", 10),
@@ -1056,12 +1430,17 @@ class PS2ToolsApp(tk.Tk):
 
         self.pages: dict[str, ttk.Frame] = {
             "dashboard": DashboardPage(self.container, self),
-            "mp4_splitter": Mp4SplitterPage(self.container, self),
+            "mp4_splitter": VideoSplitterPage(self.container, self, "MP4", "mp4"),
+            "mkv_splitter": VideoSplitterPage(self.container, self, "MKV", "mkv"),
+            "avi_splitter": VideoSplitterPage(self.container, self, "AVI", "avi"),
+            "bin_combine": BinCombinePage(self.container, self),
+            "bin_to_vcd": BinCueToVcdPage(self.container, self),
             "vcd_to_bin": VcdToBinCuePage(self.container, self),
             "bin_to_iso": BinCueToIsoPage(self.container, self),
             "iso_to_zso": IsoToZsoPage(self.container, self),
             "zso_to_iso": ZsoToIsoPage(self.container, self),
             "iso_to_chd": IsoToChdPage(self.container, self),
+            "chd_to_iso": ChdToIsoPage(self.container, self),
             "zip_tool": ZipToolPage(self.container, self),
             "settings": SettingsPage(self.container, self),
         }

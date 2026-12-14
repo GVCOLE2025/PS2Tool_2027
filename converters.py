@@ -2,10 +2,13 @@
 
 Supported conversions:
 - VCD -> BIN + CUE (PS1 POPStarter .vcd)
+- BIN/CUE -> VCD (PS1 POPStarter .vcd)
+- BIN Combine (merge multi-track .bin/.cue into a single .bin + .cue)
 - BIN/CUE -> ISO (MODE1/2352, MODE2/2352, MODE2/2336, 2048)
 - ISO -> ZSO (OPL LZ4 compressed PS2 ISO)
 - ZSO -> ISO (decompress ZSO to standard ISO)
 - ISO/CUE -> CHD (via chdman)
+- CHD -> ISO (via chdman)
 - Files/Folders -> ZIP (and Extract ZIP)
 """
 
@@ -15,6 +18,7 @@ import os
 import re
 import struct
 import subprocess
+import tempfile
 import threading
 import zipfile
 from dataclasses import dataclass
@@ -153,6 +157,288 @@ def vcd_to_bin_cue(
     if progress:
         progress(1.0, f"Created {bin_path.name} and {cue_path.name}")
     return bin_path, cue_path
+
+
+def _int_to_bcd(value: int) -> int:
+    value = max(0, min(99, value))
+    return ((value // 10) << 4) | (value % 10)
+
+
+def _frames_to_msf_bcd(frames: int) -> tuple[int, int, int]:
+    frames = max(0, frames)
+    f = frames % 75
+    total_sec = frames // 75
+    s = total_sec % 60
+    m = total_sec // 60
+    return (_int_to_bcd(m), _int_to_bcd(s), _int_to_bcd(f))
+
+
+def _resolve_cue_file(cue_dir: Path, raw_name: str) -> Path:
+    candidate = cue_dir / raw_name
+    if candidate.exists():
+        return candidate
+    target_lower = Path(raw_name).name.lower()
+    for p in cue_dir.iterdir():
+        if p.name.lower() == target_lower:
+            return p
+    return candidate
+
+
+def _parse_full_cue(cue_path: Path) -> list[tuple[Path, list[tuple[int, str, list[tuple[int, int]]]]]]:
+    """Parse all FILE blocks, TRACKs, and INDEXes from a .cue sheet.
+
+    Returns a list of (bin_path, [(track_num, mode, [(index_num, frames), ...]), ...]).
+    """
+    text = cue_path.read_text(encoding="utf-8", errors="replace")
+    files: list[tuple[Path, list[tuple[int, str, list[tuple[int, int]]]]]] = []
+    cur_tracks: list[tuple[int, str, list[tuple[int, int]]]] | None = None
+
+    for line in text.splitlines():
+        m_file = _CUE_FILE_RE.match(line)
+        if m_file:
+            fname = m_file.group(1) or m_file.group(2)
+            bin_p = _resolve_cue_file(cue_path.parent, fname)
+            cur_tracks = []
+            files.append((bin_p, cur_tracks))
+            continue
+
+        m_track = _CUE_TRACK_RE.match(line)
+        if m_track and cur_tracks is not None:
+            cur_tracks.append((int(m_track.group(1)), m_track.group(2).upper(), []))
+            continue
+
+        m_idx = _CUE_INDEX_RE.match(line)
+        if m_idx and cur_tracks:
+            idx_num = int(m_idx.group(1))
+            frames = _msf_to_frames(int(m_idx.group(2)), int(m_idx.group(3)), int(m_idx.group(4)))
+            cur_tracks[-1][2].append((idx_num, frames))
+
+    if not files:
+        raise ValueError(f"No FILE entries found in CUE sheet: {cue_path.name}")
+    for bin_p, _ in files:
+        if not bin_p.is_file():
+            raise FileNotFoundError(f"Referenced BIN file not found: {bin_p}")
+    return files
+
+
+def combine_bin_cue(
+    cue_path: Path,
+    output_dir: Path | None = None,
+    output_stem: str | None = None,
+    *,
+    progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> tuple[Path, Path]:
+    """Merge a multi-track .cue + .bin set into a single unified .bin and .cue."""
+    cue_path = Path(cue_path)
+    if not cue_path.is_file():
+        raise FileNotFoundError(f"CUE file not found: {cue_path}")
+
+    entries = _parse_full_cue(cue_path)
+    out_dir = Path(output_dir) if output_dir is not None else cue_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = output_stem or f"{cue_path.stem} (Combined)"
+    out_bin = out_dir / f"{stem}.bin"
+    out_cue = out_dir / f"{stem}.cue"
+
+    # Prevent clobbering one of the source BIN files
+    src_resolved = {p.resolve() for p, _ in entries}
+    if out_bin.resolve() in src_resolved:
+        out_bin = out_dir / f"{stem} - merged.bin"
+        out_cue = out_dir / f"{stem} - merged.cue"
+
+    total_bytes = sum(p.stat().st_size for p, _ in entries) or 1
+    copied = 0
+    cumulative_sectors = 0
+    chunk_size = 4 * 1024 * 1024
+    cue_lines = [f'FILE "{out_bin.name}" BINARY']
+
+    with out_bin.open("wb") as dst:
+        for bin_p, tracks in entries:
+            for track_num, mode, indexes in tracks:
+                cue_lines.append(f"  TRACK {track_num:02d} {mode}")
+                for idx_num, rel_frames in indexes:
+                    abs_frames = cumulative_sectors + rel_frames
+                    cue_lines.append(f"    INDEX {idx_num:02d} {_frames_to_msf_str(abs_frames)}")
+
+            file_size = bin_p.stat().st_size
+            with bin_p.open("rb") as src:
+                while True:
+                    check_cancel(cancel)
+                    chunk = src.read(chunk_size)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    copied += len(chunk)
+                    if progress:
+                        progress(
+                            min(1.0, copied / total_bytes),
+                            f"Combining {bin_p.name}: {copied / (1024 * 1024):.1f} / {total_bytes / (1024 * 1024):.1f} MiB",
+                        )
+            cumulative_sectors += file_size // RAW_SECTOR_2352
+
+    out_cue.write_text("\n".join(cue_lines) + "\n", encoding="utf-8")
+    if progress:
+        progress(1.0, f"Created {out_bin.name} and {out_cue.name}")
+    return out_bin, out_cue
+
+
+def combine_bin_files(
+    bin_paths: list[Path],
+    output_bin: Path,
+    *,
+    generate_cue: bool = True,
+    progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> tuple[Path, Path | None]:
+    """Concatenate multiple .bin files in order into a single .bin (and optional .cue)."""
+    if len(bin_paths) < 2:
+        raise ValueError("Select at least 2 BIN files to combine.")
+    resolved_inputs = [Path(p) for p in bin_paths]
+    for p in resolved_inputs:
+        if not p.is_file():
+            raise FileNotFoundError(f"BIN file not found: {p}")
+
+    output_bin = Path(output_bin)
+    output_bin.parent.mkdir(parents=True, exist_ok=True)
+    if output_bin.resolve() in {p.resolve() for p in resolved_inputs}:
+        raise ValueError("Output BIN path must be different from the input BIN files.")
+
+    total_bytes = sum(p.stat().st_size for p in resolved_inputs) or 1
+    copied = 0
+    cumulative_sectors = 0
+    chunk_size = 4 * 1024 * 1024
+    cue_lines = [f'FILE "{output_bin.name}" BINARY']
+
+    with output_bin.open("wb") as dst:
+        for idx, bin_p in enumerate(resolved_inputs, start=1):
+            mode = "MODE2/2352" if idx == 1 else "AUDIO"
+            cue_lines.append(f"  TRACK {idx:02d} {mode}")
+            cue_lines.append(f"    INDEX 01 {_frames_to_msf_str(cumulative_sectors)}")
+
+            file_size = bin_p.stat().st_size
+            with bin_p.open("rb") as src:
+                while True:
+                    check_cancel(cancel)
+                    chunk = src.read(chunk_size)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    copied += len(chunk)
+                    if progress:
+                        progress(
+                            min(1.0, copied / total_bytes),
+                            f"Combining {bin_p.name}: {copied / (1024 * 1024):.1f} / {total_bytes / (1024 * 1024):.1f} MiB",
+                        )
+            cumulative_sectors += file_size // RAW_SECTOR_2352
+
+    out_cue: Path | None = None
+    if generate_cue:
+        out_cue = output_bin.with_suffix(".cue")
+        out_cue.write_text("\n".join(cue_lines) + "\n", encoding="utf-8")
+
+    if progress:
+        progress(1.0, f"Created {output_bin.name}")
+    return output_bin, out_cue
+
+
+def _build_pops_vcd_header(
+    tracks: list[tuple[int, str, int]],
+    total_sectors: int,
+) -> bytes:
+    """Build the 1 MiB (0x100000) POPStarter VCD header with BCD CD TOC and sector counts."""
+    header = bytearray(VCD_HEADER_SIZE)
+    toc_entries: list[bytes] = []
+
+    first_track = tracks[0][0]
+    last_track = tracks[-1][0]
+    leadout_m, leadout_s, leadout_f = _frames_to_msf_bcd(total_sectors + 150)
+
+    # Lead-in descriptors: A0 (first track & CD-XA disc type 0x20), A1 (last track), A2 (lead-out)
+    toc_entries.append(bytes([0x41, 0x00, 0xA0, 0, 0, 0, 0, _int_to_bcd(first_track), 0x20, 0x00]))
+    toc_entries.append(bytes([0x41, 0x00, 0xA1, 0, 0, 0, 0, _int_to_bcd(last_track), 0x00, 0x00]))
+    toc_entries.append(bytes([0x41, 0x00, 0xA2, 0, 0, 0, 0, leadout_m, leadout_s, leadout_f]))
+
+    for track_num, mode, start_frames in tracks:
+        adr_ctrl = 0x01 if mode == "AUDIO" else 0x41
+        pm, ps, pf = _frames_to_msf_bcd(start_frames + 150)
+        toc_entries.append(
+            bytes([adr_ctrl, 0x00, _int_to_bcd(track_num), 0, 0, 0, 0, pm, ps, pf])
+        )
+
+    pos = 0
+    for entry in toc_entries:
+        if pos + 10 > 0x400:
+            break
+        header[pos : pos + 10] = entry
+        pos += 10
+
+    # POPStarter sector count fields at 0x0408 and 0x040C
+    struct.pack_into("<II", header, 0x0408, total_sectors, total_sectors)
+    return bytes(header)
+
+
+def bin_cue_to_vcd(
+    input_path: Path,
+    output_path: Path | None = None,
+    *,
+    progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> Path:
+    """Convert a .cue (single or multi-BIN) or raw .bin image to a POPStarter .VCD."""
+    input_path = Path(input_path)
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+
+    out_path = Path(output_path) if output_path is not None else input_path.with_suffix(".VCD")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    tracks_meta: list[tuple[int, str, int]] = []
+    bin_files: list[Path] = []
+
+    if input_path.suffix.lower() == ".cue":
+        parsed = _parse_full_cue(input_path)
+        cumulative_sectors = 0
+        for bin_p, tracks in parsed:
+            bin_files.append(bin_p)
+            for track_num, mode, indexes in tracks:
+                idx01 = next((f for num, f in indexes if num == 1), indexes[0][1] if indexes else 0)
+                tracks_meta.append((track_num, mode, cumulative_sectors + idx01))
+            cumulative_sectors += bin_p.stat().st_size // RAW_SECTOR_2352
+        total_sectors = cumulative_sectors
+    else:
+        bin_files = [input_path]
+        total_sectors = input_path.stat().st_size // RAW_SECTOR_2352
+        tracks_meta = [(1, "MODE2/2352", 0)]
+
+    if not tracks_meta or total_sectors == 0:
+        raise ValueError("Input BIN/CUE contains no valid 2352-byte sectors.")
+
+    header = _build_pops_vcd_header(tracks_meta, total_sectors)
+    total_bytes = sum(p.stat().st_size for p in bin_files) or 1
+    copied = 0
+    chunk_size = 4 * 1024 * 1024
+
+    with out_path.open("wb") as dst:
+        dst.write(header)
+        for bin_p in bin_files:
+            with bin_p.open("rb") as src:
+                while True:
+                    check_cancel(cancel)
+                    chunk = src.read(chunk_size)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    copied += len(chunk)
+                    if progress:
+                        progress(
+                            min(1.0, copied / total_bytes),
+                            f"Writing VCD: {copied / (1024 * 1024):.1f} / {total_bytes / (1024 * 1024):.1f} MiB",
+                        )
+
+    if progress:
+        progress(1.0, f"Created {out_path.name}")
+    return out_path
 
 
 # =============================================================================
@@ -656,6 +942,157 @@ def iso_to_chd(
     if ret != 0:
         detail = last_lines[-1] if last_lines else f"exit code {ret}"
         raise RuntimeError(f"chdman failed: {detail}")
+
+    if progress:
+        progress(1.0, f"Created {out_path.name}")
+    return out_path
+
+
+def _detect_chd_disc_type(chd_path: Path, exe: str) -> str:
+    """Return 'cd' or 'dvd' by inspecting `chdman info -i <chd>`."""
+    kwargs = {}
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    res = subprocess.run(
+        [exe, "info", "-i", str(chd_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        **kwargs,
+    )
+    info_text = (res.stdout + "\n" + res.stderr).upper()
+    if any(marker in info_text for marker in ("CHT2", "CHTR", "CDZL", "CDLZ", "CDFL", "2448")):
+        return "cd"
+    return "dvd"
+
+
+def build_chd_extract_command(
+    chd_path: Path,
+    output_path: Path,
+    *,
+    mode: str = "auto",
+    chdman_path: str | None = None,
+    temp_bin_path: Path | None = None,
+) -> tuple[str, list[str]]:
+    """Build the chdman extraction command and return (resolved_mode, cmd)."""
+    exe = chdman_path or find_chdman()
+    if not exe:
+        raise RuntimeError(
+            "chdman was not found. Install 'mame-tools' (Linux: sudo apt install mame-tools) "
+            "or set the chdman.exe path in Settings."
+        )
+
+    mode_norm = mode.lower()
+    if mode_norm == "auto":
+        mode_norm = _detect_chd_disc_type(chd_path, exe)
+    if mode_norm == "dvd":
+        return ("dvd", [exe, "extractdvd", "-f", "-i", str(chd_path), "-o", str(output_path)])
+    if mode_norm == "cd":
+        cmd = [exe, "extractcd", "-f", "-i", str(chd_path), "-o", str(output_path)]
+        if temp_bin_path is not None:
+            cmd += ["-ob", str(temp_bin_path)]
+        return ("cd", cmd)
+    raise ValueError(f"Unsupported CHD extraction mode: {mode}")
+
+
+def _run_chdman_with_progress(
+    cmd: list[str],
+    *,
+    progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
+    progress_scale: float = 1.0,
+) -> None:
+    kwargs = {}
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        **kwargs,
+    )
+    last_lines: list[str] = []
+    assert proc.stdout is not None
+    for raw_line in iter(proc.stdout.readline, ""):
+        if cancel is not None and cancel.is_set():
+            proc.terminate()
+            proc.wait(timeout=5)
+            raise CancelledError("CHD operation cancelled by user.")
+        for segment in raw_line.replace("\r", "\n").splitlines():
+            seg = segment.strip()
+            if not seg:
+                continue
+            last_lines.append(seg)
+            if len(last_lines) > 20:
+                last_lines.pop(0)
+            m = _CHD_PCT_RE.search(seg)
+            if m and progress:
+                pct = min(1.0, max(0.0, float(m.group(1)) / 100.0)) * progress_scale
+                progress(pct, seg)
+
+    ret = proc.wait()
+    if ret != 0:
+        detail = last_lines[-1] if last_lines else f"exit code {ret}"
+        raise RuntimeError(f"chdman failed: {detail}")
+
+
+def chd_to_iso(
+    chd_path: Path,
+    output_path: Path | None = None,
+    *,
+    mode: str = "auto",
+    chdman_path: str | None = None,
+    progress: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
+) -> Path:
+    """Convert a .chd disc image back to .iso (uses extractdvd, or extractcd + BIN/CUE -> ISO)."""
+    chd_path = Path(chd_path)
+    if not chd_path.is_file():
+        raise FileNotFoundError(f"CHD file not found: {chd_path}")
+
+    out_path = Path(output_path) if output_path is not None else chd_path.with_suffix(".iso")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    exe = chdman_path or find_chdman()
+    if not exe:
+        raise RuntimeError(
+            "chdman was not found. Install 'mame-tools' (Linux: sudo apt install mame-tools) "
+            "or set the chdman.exe path in Settings."
+        )
+
+    resolved_mode = mode.lower()
+    if resolved_mode == "auto":
+        if progress:
+            progress(0.0, "Inspecting CHD disc type...")
+        resolved_mode = _detect_chd_disc_type(chd_path, exe)
+
+    if resolved_mode == "dvd":
+        _, cmd = build_chd_extract_command(chd_path, out_path, mode="dvd", chdman_path=exe)
+        if progress:
+            progress(0.0, f"Running {Path(exe).name} extractdvd...")
+        _run_chdman_with_progress(cmd, progress=progress, cancel=cancel)
+    elif resolved_mode == "cd":
+        with tempfile.TemporaryDirectory(prefix="ps2tool_chd_") as tmp:
+            tmp_dir = Path(tmp)
+            tmp_cue = tmp_dir / f"{chd_path.stem}.cue"
+            tmp_bin = tmp_dir / f"{chd_path.stem}.bin"
+            _, cmd = build_chd_extract_command(
+                chd_path, tmp_cue, mode="cd", chdman_path=exe, temp_bin_path=tmp_bin
+            )
+            if progress:
+                progress(0.0, f"Running {Path(exe).name} extractcd...")
+            _run_chdman_with_progress(cmd, progress=progress, cancel=cancel, progress_scale=0.6)
+
+            def iso_progress(pct: float, msg: str) -> None:
+                if progress:
+                    progress(0.6 + pct * 0.4, msg)
+
+            bin_cue_to_iso(tmp_cue, out_path, progress=iso_progress, cancel=cancel)
+    else:
+        raise ValueError(f"Unsupported CHD extraction mode: {mode}")
 
     if progress:
         progress(1.0, f"Created {out_path.name}")
